@@ -5,7 +5,7 @@
 #   Linux: $XDG_CONFIG_HOME/skv-shim/config.yaml（未设置、为空或非绝对路径时回退 $HOME/.config/skv-shim/config.yaml）
 #   macOS: ~/Library/Application Support/skv-shim/config.yaml
 # 配置文件及所在目录须归当前用户所有：Unix 配置文件权限为 0600 或 0400，目录须为真实目录且不可被其他用户写入；
-# Windows 配置文件须归当前用户所有，不限制 DACL 主体，所在目录须为真实目录。含特殊字符的字符串请加引号。
+# Windows 默认配置文件须归当前用户所有并仅允许该用户访问，所在目录须为真实目录。含特殊字符的字符串请加引号。
 
 # 必填。skv-server 地址。必须使用 HTTPS；仅 localhost、127.0.0.1、::1 允许 HTTP。
 server_url: 'https://skv.example.invalid'
@@ -27,3 +27,8 @@ auth_key: "<服务端签发的客户端授权key>"
 
 # 可选。单次请求超时时间，单位毫秒，1..3600000，默认 15000。
 # request_timeout_ms: 15000
+
+# 可选。仅 Windows 默认后台实例使用，其他平台保留此设置。
+# 使用 skv-shim pageant enable 或 disable 修改，默认关闭。
+pageant:
+  enabled: false

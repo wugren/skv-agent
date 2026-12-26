@@ -60,3 +60,54 @@ fn unit_t001_connect_parameters() {
         }
     });
 }
+
+#[test]
+fn unit_quoted_auth_key() {
+    use support::connection;
+
+    let key = token();
+    let original = format!(
+        "server_url: https://example.invalid/\nauth_key: >-\n  {key}\n\
+         connect_timeout_ms: 5000\nrequest_timeout_ms: 15000\npageant:\n  enabled: false\n"
+    );
+    let cfg = config::parse(original.as_bytes()).unwrap();
+    assert!(connection::fingerprint_bytes(&cfg).unwrap().as_slice() == original.as_bytes());
+    let saved = connection::encode(Some(&cfg), false).unwrap();
+    let expected = format!("auth_key: \"{key}\"");
+    assert!(std::str::from_utf8(&saved).unwrap().lines().any(|line| line == expected));
+    let parsed = config::parse(&saved).unwrap();
+    assert!(parsed.auth_key.as_str() == key);
+    assert!(connection::fingerprint_bytes(&parsed).unwrap().as_slice() == original.as_bytes());
+}
+
+#[test]
+fn unit_unified_yaml() {
+    use support::connection;
+
+    let key = token();
+    let url = "https://skv.example.invalid/a:b";
+    let mut cfg = parse(&["--server-url", url, "--auth-key", &key]).unwrap();
+    cfg.socket_path = Some(r"\\.\pipe\测试 #1: 'quoted'".into());
+    let bytes = connection::encode(Some(&cfg), true).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.lines().any(|line| line.starts_with("server_url: ")));
+    assert!(text.contains("\npageant:\n  enabled: true"));
+    let settings = config::parse_settings(&bytes).unwrap();
+    assert!(settings.pageant_enabled);
+    let parsed = settings.connection.unwrap();
+    assert_eq!(parsed.socket_path, cfg.socket_path);
+    assert_eq!(parsed.server_url, cfg.server_url);
+    assert!(parsed.auth_key.as_str() == key);
+
+    let base = format!("server_url: {url}\nauth_key: {key}\n");
+    assert!(!config::parse_settings(base.as_bytes()).unwrap().pageant_enabled);
+    let only = connection::encode(None, true).unwrap();
+    let pending = config::parse_settings(&only).unwrap();
+    assert!(pending.pageant_enabled && pending.connection.is_none());
+    assert!(config::parse(&only).is_err());
+    for invalid in ["true", "\n  enabled: 'true'", "\n  enabled: 1", "\n  other: true", "["] {
+        let input = format!("{base}pageant: {invalid}\n");
+        let error = config::parse_settings(input.as_bytes()).err().unwrap();
+        assert!(!error.0.contains(&key));
+    }
+}

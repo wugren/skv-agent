@@ -180,7 +180,7 @@ impl Profile {
     }
 
     fn generated(&self) -> PathBuf {
-        self.dir.join("connection.yaml")
+        self.dir.join("config.yaml")
     }
 
     fn pid(&self) -> u32 {
@@ -371,8 +371,7 @@ fn integration_t008_concurrency_and_identity_isolation() {
     let next = Server::new(2);
     let pid = profile.activate(&old);
     assert_eq!(profile.activate(&old), pid);
-    let json: serde_json::Value = serde_json::from_slice(&fs::read(profile.generated()).unwrap()).unwrap();
-    let formatted = serde_json::to_string_pretty(&json).unwrap();
+    let formatted = format!("# retained comment\n{}", fs::read_to_string(profile.generated()).unwrap());
     fs::write(profile.generated(), &formatted).unwrap();
     assert_eq!(profile.activate(&old), pid);
     assert!(fs::read_to_string(profile.generated()).unwrap() == formatted);
@@ -380,7 +379,7 @@ fn integration_t008_concurrency_and_identity_isolation() {
     // Explicit --config processes under the same profile are independent.
     let explicit = Profile::new();
     let stored = fs::read_to_string(profile.generated()).unwrap();
-    let mut config: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let mut config: serde_json::Value = serde_saphyr::from_str(&stored).unwrap();
     config["socket_path"] = explicit.socket.clone().into();
     let path = profile.dir.join("explicit.yaml");
     connection::open_private(&path).unwrap()

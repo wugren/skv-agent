@@ -49,19 +49,42 @@ pub(crate) async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let mut binding: Option<LocalBinding> = None;
-    let mut bind_attempted = false;
-    let mut known_keys: HashMap<Vec<u8>, KeyDetails> = HashMap::new();
-    loop {
-        let Some(payload) = read_frame(&mut stream).await? else {
-            return Ok(());
-        };
-        let response = match decode_request(&payload) {
+    let mut session = Session::default();
+    while let Some(payload) = read_frame(&mut stream).await? {
+        let response = session.respond(&payload, &client).await;
+        write_frame(&mut stream, &response).await?;
+    }
+    Ok(())
+}
+
+// A legacy Pageant message has no connection on which to bind a session.
+#[cfg(windows)]
+pub(crate) async fn pageant_request(payload: &[u8], client: Arc<AgentClient>) -> Vec<u8> {
+    use crate::protocol::{SSH_AGENTC_REQUEST_IDENTITIES, SSH_AGENTC_SIGN_REQUEST};
+
+    match payload {
+        [SSH_AGENTC_REQUEST_IDENTITIES | SSH_AGENTC_SIGN_REQUEST, ..] => {
+            Session::default().respond(payload, &client).await
+        }
+        _ => failure_response(),
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    binding: Option<LocalBinding>,
+    bind_attempted: bool,
+    known_keys: HashMap<Vec<u8>, KeyDetails>,
+}
+
+impl Session {
+    async fn respond(&mut self, payload: &[u8], client: &AgentClient) -> Vec<u8> {
+        match decode_request(payload) {
             Ok(AgentRequest::RequestIdentities) => match client.list_keys().await {
                 Ok(keys) => {
-                    known_keys.clear();
+                    self.known_keys.clear();
                     for key in &keys {
-                        known_keys.insert(
+                        self.known_keys.insert(
                             key.key_blob.clone(),
                             KeyDetails {
                                 key_id: key.key_id.clone(),
@@ -91,8 +114,8 @@ where
                 signature,
                 is_forwarding,
             }) => {
-                bind_attempted = true;
-                if binding
+                self.bind_attempted = true;
+                if self.binding
                     .as_ref()
                     .is_some_and(|active| !expired(active.expires_at))
                 {
@@ -102,13 +125,13 @@ where
                     );
                     failure_response()
                 } else {
-                    binding = None;
+                    self.binding = None;
                     match client
                         .bind(&host_key, &session_id, &signature, is_forwarding)
                         .await
                     {
                         Ok(created) => {
-                            binding = Some(LocalBinding {
+                            self.binding = Some(LocalBinding {
                                 id: created.id,
                                 expires_at: created.expires_at,
                             });
@@ -134,14 +157,14 @@ where
                 data,
                 flags,
             }) => {
-                let label = key_label(&key_blob, known_keys.get(&key_blob));
-                let binding_expired = binding
+                let label = key_label(&key_blob, self.known_keys.get(&key_blob));
+                let binding_expired = self.binding
                     .as_ref()
                     .is_some_and(|active| expired(active.expires_at));
-                let mode = if binding
+                let mode = if self.binding
                     .as_ref()
                     .is_some_and(|active| !expired(active.expires_at))
-                    || bind_attempted
+                    || self.bind_attempted
                 {
                     "bound"
                 } else {
@@ -154,10 +177,10 @@ where
                     );
                     failure_response()
                 } else {
-                    let active_id = match &binding {
+                    let active_id = match &self.binding {
                         Some(active) if !expired(active.expires_at) => Some(active.id.clone()),
                         _ => {
-                            binding = None;
+                            self.binding = None;
                             None
                         }
                     };
@@ -189,12 +212,12 @@ where
                                         | ClientError::InvalidResponse
                                         | ClientError::ResponseTooLarge
                                 ) {
-                                    binding = None;
+                                    self.binding = None;
                                 }
                                 failure_response()
                             }
                         }
-                    } else if bind_attempted {
+                    } else if self.bind_attempted {
                         let reason = if binding_expired {
                             "binding_expired"
                         } else {
@@ -236,7 +259,10 @@ where
             Err(error) => {
                 let reason = match error {
                     DecodeError::Unsupported => "unsupported_request",
-                    DecodeError::Malformed => "malformed_request",
+                    DecodeError::Malformed => {
+                        self.bind_attempted |= crate::protocol::is_session_bind(payload);
+                        "malformed_request"
+                    }
                 };
                 sfo_log::warn!(
                     target: "skv_shim",
@@ -244,7 +270,6 @@ where
                 );
                 failure_response()
             }
-        };
-        write_frame(&mut stream, &response).await?;
+        }
     }
 }

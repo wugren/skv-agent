@@ -10,7 +10,8 @@ use crate::{connection, endpoint, instance, protocol};
 
 pub(crate) fn fingerprint(config: &ShimConfig) -> Result<String, String> {
     let mut hash = Sha256::new();
-    hash.update(&*connection::encode(config)?);
+    // Pageant can be toggled without changing the connection identity.
+    hash.update(&*connection::fingerprint_bytes(config)?);
     // The default Unix socket can differ between login environments.
     hash.update(endpoint::name(config).map_err(|e| e.to_string())?);
     Ok(format!("{:x}", hash.finalize()))
@@ -35,39 +36,117 @@ async fn probe(name: &str, config: &ShimConfig) -> Result<(), String> {
     }
 }
 
-async fn start(dir: &Path, remove_env: Option<&str>, expected: Option<&str>) -> Result<(), String> {
-    let mut child = instance::spawn(remove_env)?;
-    timeout(Duration::from_secs(10), async {
+async fn start(
+    dir: &Path,
+    remove_env: Option<&str>,
+    expected: Option<&str>,
+) -> Result<instance::Snapshot, String> {
+    let mut child = instance::spawn(remove_env, expected)?;
+    let pid = child.id().to_string();
+    let result = timeout(Duration::from_secs(10), async {
         loop {
             if child.try_wait().map_err(|_| "could not check background Agent")?.is_some() {
                 return Err("background Agent failed to start; check the endpoint".to_owned());
             }
-            if let Some(current) = instance::running(dir)? {
-                if expected.is_none_or(|value| value == current) {
-                    return Ok(());
+            if let Some(current) = instance::poll_startup(dir)? {
+                if current.id.split(':').next() != Some(pid.as_str()) {
+                    return Err("another managed Agent started; retry".into());
+                }
+                if expected.is_none_or(|value| value == current.fingerprint) {
+                    return Ok(current);
                 }
             }
             sleep(Duration::from_millis(50)).await;
         }
-    }).await.map_err(|_| "background Agent startup timed out".to_owned())?
+    }).await.unwrap_or_else(|_| Err("background Agent startup timed out".into()));
+    if result.is_err() && child.try_wait().map_err(|_| "could not check background Agent")?.is_none() {
+        // Only signal our own child. If startup stalled before publication,
+        // reap it by its process handle before attempting recovery.
+        if let Ok(Some(current)) = instance::poll_startup(dir) {
+            if current.id.split(':').next() == Some(pid.as_str())
+                && instance::stop_if_current(dir, Some(&current)).await.is_ok()
+            {
+                return result;
+            }
+        }
+        if child.kill().is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+            return Err("could not stop failed Agent startup".into());
+        }
+        child.wait().map_err(|_| "could not reap failed Agent startup")?;
+    }
+    result
+}
+
+fn selected_fingerprint() -> Option<String> {
+    connection::load_selected().and_then(|cfg| fingerprint(&cfg)).ok()
+}
+
+// Both commands serialize with instance::transaction. Only connect changes
+// credentials and performs a remote probe after local readiness.
+pub(crate) struct Restart<'a> {
+    pub dir: &'a Path,
+    pub current: Option<&'a instance::Snapshot>,
+    pub expected: &'a str,
+    pub remove_env: Option<&'a str>,
+}
+
+impl Restart<'_> {
+    pub async fn run(
+        self,
+        apply: impl FnOnce() -> Result<(), String>,
+        rollback: impl FnOnce() -> Result<(), String>,
+        verify: impl Future<Output = Result<(), String>>,
+    ) -> Result<instance::Snapshot, String> {
+        let previous = self.current.map(|s| s.fingerprint.as_str());
+        if let Some(active) = previous.filter(|value| !value.is_empty()) {
+            if selected_fingerprint().as_deref() != Some(active) {
+                return Err("configuration on disk differs from the running Agent; restore the file or restart the Agent first".into());
+            }
+        }
+        instance::stop_if_current(self.dir, self.current).await?;
+        if let Err(error) = apply() {
+            start(self.dir, self.remove_env, previous).await
+                .map_err(|_| "save failed and previous Agent could not be restarted")?;
+            return Err(error);
+        }
+        let error = match start(self.dir, self.remove_env, Some(self.expected)).await {
+            Ok(started) => match verify.await {
+                Ok(()) => return Ok(started),
+                Err(error) => {
+                    instance::stop_if_current(self.dir, Some(&started)).await?;
+                    error
+                }
+            },
+            Err(error) => error,
+        };
+        if instance::snapshot(self.dir)?.is_some() {
+            return Err("activation failed and another Agent is running; check settings".into());
+        }
+        rollback().map_err(|_| "activation failed and settings could not be restored")?;
+        start(self.dir, self.remove_env, previous).await
+            .map_err(|_| "activation failed and previous Agent could not be restarted")?;
+        Err(error)
+    }
 }
 
 pub(crate) async fn activate(config: ShimConfig, remove_env: Option<&str>) -> Result<(), String> {
     let name = endpoint::name(&config).map_err(|e| e.to_string())?;
     let expected = fingerprint(&config)?;
-    let bytes = connection::encode(&config)?;
     let dir = connection::directory()?;
     let _transaction = instance::transaction(&dir)?;
     let saved = connection::snapshot(&dir)?;
-    let current = instance::running(&dir)?;
-    let selected = || connection::load_selected().and_then(|cfg| fingerprint(&cfg)).ok();
-    let previous = selected();
+    let original = saved.as_ref().map(|v| v.as_slice());
+    let settings = original.map(crate::config::parse_settings)
+        .transpose().map_err(|e| e.0)?.unwrap_or_default();
+    let previous = settings.connection.as_ref().map(fingerprint).transpose()?;
+    let bytes = connection::encode(Some(&config), settings.pageant_enabled)?;
+    let current = instance::snapshot(&dir)?;
 
     // Don't take a working Agent down for credentials the server won't accept.
     let client = AgentClient::new(&config)
         .map_err(|_| "could not initialize HTTP client")?;
     if let Err(error) = client.list_keys().await {
-        if current.is_none() && instance::running(&dir)?.is_none() && selected().is_none() {
+        if current.is_none() && instance::snapshot(&dir)?.is_none() && selected_fingerprint().is_none() {
             start(&dir, remove_env, Some("")).await?;
         }
         return Err(error.to_string());
@@ -75,45 +154,40 @@ pub(crate) async fn activate(config: ShimConfig, remove_env: Option<&str>) -> Re
 
     // A human can edit the files independently of the transaction lock.
     // Never stop an Agent if a rollback would load a different identity.
-    if instance::running(&dir)? != current
+    if instance::snapshot(&dir)? != current
         || connection::snapshot(&dir)? != saved
-        || selected() != previous
+        || selected_fingerprint() != previous
     {
         return Err("configuration or Agent changed during connect; retry".into());
     }
-    if let Some(active) = current.as_deref().filter(|s| !s.is_empty()) {
-        if previous.as_deref() != Some(active) {
-            return Err("configuration on disk differs from the running Agent; restore the file or restart the Agent first".into());
-        }
-    }
     let changed = saved.is_none() || previous.as_deref() != Some(&expected);
-    if !changed && current.as_deref() == Some(&expected) {
+    if !changed && current.as_ref().is_some_and(|s| s.fingerprint == expected) {
         probe(&name, &config).await?;
     } else {
-        // Release the old endpoint first. A waiting process must not race the
-        // replacement by loading the new file before we have stopped it.
-        instance::stop(&dir).await?;
-        if changed {
-            if let Err(err) = connection::save(&dir, Some(&bytes)) {
-                start(&dir, remove_env, current.as_deref()).await
-                    .map_err(|_| "save failed and previous Agent could not be restarted")?;
-                return Err(err);
-            }
-        }
-        let activation = async {
-            start(&dir, remove_env, Some(&expected)).await?;
-            probe(&name, &config).await
-        }.await;
-        if let Err(err) = activation {
-            instance::stop(&dir).await?;
-            if changed {
-                connection::save(&dir, saved.as_ref().map(|v| v.as_slice()))
-                    .map_err(|_| "activation failed and previous configuration could not be restored")?;
-            }
-            start(&dir, remove_env, current.as_deref()).await
-                .map_err(|_| "activation failed and previous Agent could not be restarted")?;
-            return Err(err);
-        }
+        let restart = Restart {
+            dir: &dir,
+            current: current.as_ref(),
+            expected: &expected,
+            remove_env,
+        };
+        restart.run(
+            || {
+                if connection::snapshot(&dir)? != saved || selected_fingerprint() != previous {
+                    return Err("configuration changed while stopping the Agent; retry".into());
+                }
+                if changed {
+                    connection::save(&dir, original, Some(&bytes))?;
+                }
+                Ok(())
+            },
+            || {
+                if changed {
+                    connection::save(&dir, Some(&bytes), original)?;
+                }
+                Ok(())
+            },
+            probe(&name, &config),
+        ).await?;
     }
     println!("skv-shim: listening on {name}");
     println!("skv-shim: {}", endpoint::setup_hint(&name));

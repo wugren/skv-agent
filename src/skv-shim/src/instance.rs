@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::connection::open_private;
 
+const EXPECTED_CONFIG: &str = "SKV_SHIM_EXPECTED_CONFIG";
 const BUSY: &str = "another managed skv-shim instance is already running";
 const BAD_STATE: &str = "could not verify managed skv-shim instance";
 const STOP_FAILED: &str = "could not signal managed skv-shim instance";
@@ -54,10 +55,21 @@ impl Instance {
         })
     }
 
-    pub(crate) fn ready(&self, fingerprint: &str) -> Result<(), String> {
+    // Publish the pair's actual state together with the OpenSSH fingerprint.
+    // A pending command takes the same lock when saving the preference.
+    pub(crate) fn ready(
+        &self,
+        fingerprint: &str,
+        #[cfg(windows)] start_pageant: impl FnOnce(&Path) -> bool,
+    ) -> Result<(), String> {
         let mut record = state(&self.dir)?;
+        #[cfg(windows)]
+        let pageant = start_pageant(&self.dir);
         record.set_len(0).map_err(|_| BAD_STATE)?;
-        write!(record, "{}\n{fingerprint}", self.signal.id()).map_err(|_| BAD_STATE.into())
+        write!(record, "{}\n{fingerprint}", self.signal.id()).map_err(|_| BAD_STATE)?;
+        #[cfg(windows)]
+        write!(record, "\npageant={pageant}").map_err(|_| BAD_STATE)?;
+        Ok(())
     }
 
     pub(crate) async fn stopped(&self) {
@@ -69,28 +81,91 @@ impl Instance {
     }
 }
 
-fn inspect(dir: &Path, request_stop: bool) -> Result<Option<String>, String> {
-    let record = state(dir)?;
-    let lifetime = open_private(&dir.join("instance.lock"))?;
-    if !platform::held(&lifetime)? {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub id: String,
+    pub fingerprint: String,
+    #[cfg(windows)]
+    pub pageant: Option<bool>,
+}
+
+fn inspect(record: &File, lifetime: &File) -> Result<Option<Snapshot>, String> {
+    if !platform::held(lifetime)? {
         return Ok(None);
     }
     let mut stamp = String::new();
     record.take(256).read_to_string(&mut stamp).map_err(|_| BAD_STATE)?;
     let (id, fingerprint) = stamp.split_once('\n').ok_or(BAD_STATE)?;
-    if request_stop {
-        platform::request(&lifetime, id)?;
+    #[cfg(windows)]
+    let (fingerprint, pageant) = match fingerprint.split_once('\n') {
+        None => (fingerprint, None), // waiting or a pre-restart version
+        Some((value, "pageant=true")) => (value, Some(true)),
+        Some((value, "pageant=false")) => (value, Some(false)),
+        _ => return Err(BAD_STATE.into()),
+    };
+    Ok(Some(Snapshot {
+        id: id.to_owned(),
+        fingerprint: fingerprint.to_owned(),
+        #[cfg(windows)]
+        pageant,
+    }))
+}
+
+// The child can hold the publication lock while initializing the two
+// Pageant endpoints. Let the asynchronous caller own the startup deadline.
+pub(crate) fn poll_startup(dir: &Path) -> Result<Option<Snapshot>, String> {
+    let record = open_private(&dir.join("instance.state"))?;
+    match record.try_lock() {
+        Ok(()) => inspect(&record, &open_private(&dir.join("instance.lock"))?),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(_)) => Err(BAD_STATE.into()),
     }
-    Ok(Some(fingerprint.to_owned()))
 }
 
+pub(crate) fn snapshot(dir: &Path) -> Result<Option<Snapshot>, String> {
+    inspect(&state(dir)?, &open_private(&dir.join("instance.lock"))?)
+}
+
+#[cfg(windows)]
+pub(crate) fn ready_or_save(
+    dir: &Path,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<Snapshot>, String> {
+    let record = state(dir)?;
+    let current = inspect(&record, &open_private(&dir.join("instance.lock"))?)?;
+    if current.as_ref().is_some_and(|s| !s.fingerprint.is_empty()) {
+        return Ok(current);
+    }
+    save()?;
+    Ok(None)
+}
+
+#[cfg(test)]
 pub(crate) fn running(dir: &Path) -> Result<Option<String>, String> {
-    inspect(dir, false)
+    Ok(snapshot(dir)?.map(|s| s.fingerprint))
 }
 
+#[cfg(all(windows, test))]
+pub(crate) fn ready_id(dir: &Path) -> Result<Option<String>, String> {
+    Ok(snapshot(dir)?.and_then(|s| (!s.fingerprint.is_empty()).then_some(s.id)))
+}
+
+#[cfg(test)]
 pub(crate) async fn stop(dir: &Path) -> Result<(), String> {
-    if inspect(dir, true)?.is_none() {
-        return Ok(());
+    let current = snapshot(dir)?;
+    stop_if_current(dir, current.as_ref()).await
+}
+
+pub(crate) async fn stop_if_current(dir: &Path, expected: Option<&Snapshot>) -> Result<(), String> {
+    {
+        let record = state(dir)?;
+        let lifetime = open_private(&dir.join("instance.lock"))?;
+        let current = inspect(&record, &lifetime)?;
+        if current.as_ref() != expected {
+            return Err("managed Agent changed before restart; retry".into());
+        }
+        let Some(owner) = current else { return Ok(()) };
+        platform::request(&lifetime, &owner.id)?;
     }
     let lock = open_private(&dir.join("instance.lock"))?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -103,12 +178,26 @@ pub(crate) async fn stop(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn spawn(remove_env: Option<&str>) -> Result<Child, String> {
+// Only a managed replacement has an expected fingerprint. Compare the
+// parsed configuration before making any endpoint available to clients.
+pub(crate) fn verify_startup(fingerprint: &str) -> Result<(), String> {
+    if std::env::var_os(EXPECTED_CONFIG).is_some_and(|value| value != fingerprint) {
+        return Err("configuration changed during Agent startup".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn spawn(remove_env: Option<&str>, expected: Option<&str>) -> Result<Child, String> {
     let exe = std::env::current_exe().map_err(|_| "could not locate skv-shim")?;
     let mut command = Command::new(exe);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(name) = remove_env {
         command.env_remove(name);
+    }
+    if let Some(fingerprint) = expected.filter(|s| !s.is_empty()) {
+        command.env(EXPECTED_CONFIG, fingerprint);
+    } else {
+        command.env_remove(EXPECTED_CONFIG);
     }
     #[cfg(unix)]
     {

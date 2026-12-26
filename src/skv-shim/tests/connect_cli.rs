@@ -61,7 +61,7 @@ fn dv_t002_connect_examples() {
         assert!(!String::from_utf8_lossy(&result.stderr).contains(token));
         assert!(!String::from_utf8_lossy(&result.stdout).contains(token));
     }
-    assert!(!profile(root).join("connection.yaml").exists());
+    assert!(!profile(root).join("config.yaml").exists());
 }
 
 struct Background(Child);
@@ -106,8 +106,8 @@ fn dv_t004_wait_until_valid_then_stop_polling() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
     let dir = profile(root);
-    let legacy = dir.join("config.yaml");
-    let generated = dir.join("connection.yaml");
+    let legacy = dir.join("connection.yaml");
+    let generated = dir.join("config.yaml");
     let mut bg = launch(root);
     wait_for(&mut bg, root, "waiting for valid configuration");
     let socket = if cfg!(windows) {
@@ -149,5 +149,8 @@ fn dv_t004_wait_until_valid_then_stop_polling() {
     assert_eq!(fs::read_to_string(root.join("messages")).unwrap().matches("listening").count(), 1);
     drop(bg);
     let mut restarted = launch(root);
-    wait_for(&mut restarted, root, &socket.replace("wait", "old"));
+    wait_for(&mut restarted, root, "waiting for valid configuration");
+    assert!(fs::read_to_string(&legacy).unwrap() == valid.replace("wait", "old"));
+    write(&generated, &valid);
+    wait_for(&mut restarted, root, &socket);
 }

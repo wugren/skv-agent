@@ -11,14 +11,14 @@ use crate::config::{
     MAX_TIMEOUT_MS, ShimConfig,
 };
 
-const GENERATED: &str = "connection.yaml";
+const CONFIG_FILE: &str = "config.yaml";
 
 #[derive(Args)]
 #[command(
     group(ArgGroup::new("credential").required(true)
         .args(["auth_key", "auth_key_env", "auth_key_stdin"])),
     after_help = "Example: skv-shim connect --server-url https://skv.example.invalid --auth-key-env SKV_TOKEN\n\
-                  The raw token is saved in plaintext in your private connection.yaml."
+                  The raw token is saved in plaintext in your private config.yaml."
 )]
 pub(crate) struct ConnectArgs {
     /// HTTPS URL of skv-server (HTTP is allowed on loopback)
@@ -84,27 +84,56 @@ pub(crate) fn parse_args(args: ConnectArgs) -> Result<ShimConfig, String> {
     Ok(config)
 }
 
-// JSON is a YAML subset. A borrowed struct fixes the field order for the ready
-// fingerprint and lets the serializer escape all user-supplied strings.
-pub(crate) fn encode(config: &ShimConfig) -> Result<Zeroizing<Vec<u8>>, String> {
+pub(crate) fn encode(
+    config: Option<&ShimConfig>,
+    enabled: bool,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    encode_document(config, enabled, serde_saphyr::DoubleQuoted)
+}
+
+// Running agents fingerprint the original YAML representation. Keep that input
+// stable even when the on-disk presentation of auth_key changes.
+pub(crate) fn fingerprint_bytes(config: &ShimConfig) -> Result<Zeroizing<Vec<u8>>, String> {
+    encode_document(Some(config), false, std::convert::identity)
+}
+
+fn encode_document<'a, K: Serialize>(
+    config: Option<&'a ShimConfig>,
+    enabled: bool,
+    format_key: impl FnOnce(&'a str) -> K,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     #[derive(Serialize)]
-    struct Stored<'a> {
+    struct Pageant {
+        enabled: bool,
+    }
+
+    #[derive(Serialize)]
+    struct Document<'a, K> {
+        #[serde(flatten)]
+        connection: Option<Stored<'a, K>>,
+        pageant: Pageant,
+    }
+
+    #[derive(Serialize)]
+    struct Stored<'a, K> {
         server_url: &'a str,
-        auth_key: &'a str,
+        auth_key: K,
         #[serde(skip_serializing_if = "Option::is_none")]
         socket_path: Option<&'a Path>,
         connect_timeout_ms: u64,
         request_timeout_ms: u64,
     }
-    let stored = Stored {
+    let connection = config.map(|config| Stored {
         server_url: config.server_url.as_str(),
-        auth_key: &config.auth_key,
+        auth_key: format_key(&config.auth_key),
         socket_path: config.socket_path.as_deref(),
         connect_timeout_ms: config.connect_timeout_ms,
         request_timeout_ms: config.request_timeout_ms,
-    };
+    });
+    let document = Document { connection, pageant: Pageant { enabled } };
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_CONFIG_BYTES));
-    serde_json::to_writer(&mut *bytes, &stored).map_err(|_| "could not encode connection")?;
+    serde_saphyr::to_io_writer(&mut *bytes, &document)
+        .map_err(|_| "could not encode config.yaml")?;
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err("configuration file exceeds 64 KiB".into());
     }
@@ -122,27 +151,14 @@ pub(crate) fn directory() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-pub(crate) fn selected_path() -> Result<PathBuf, String> {
-    let legacy = config::default_config_path().map_err(|e| e.0)?;
-    let path = legacy.with_file_name(GENERATED);
-    // A dangling symlink or unreadable file must never select a different identity.
-    match fs::symlink_metadata(&path) {
-        Ok(_) => Ok(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(legacy),
-        Err(_) => Err("could not inspect connection.yaml".into()),
-    }
-}
-
 pub(crate) fn load_selected() -> Result<ShimConfig, String> {
-    let path = selected_path()?;
-    let config = if path.ends_with(GENERATED) {
-        let dir = path.parent().ok_or("missing configuration directory")?;
-        let bytes = snapshot(dir)?.ok_or("connection.yaml disappeared")?;
-        config::parse(&bytes)
-    } else {
-        config::load_from(&path)
-    };
-    config.map_err(|e| format!("{}: {e}", path.display()))
+    let path = config::default_config_path().map_err(|e| e.0)?;
+    let dir = path.parent().ok_or("missing configuration directory")?;
+    let result = snapshot(dir).and_then(|bytes| {
+        let bytes = bytes.ok_or("configuration file could not be read")?;
+        config::parse(&bytes).map_err(|error| error.0)
+    });
+    result.map_err(|error| format!("{}: {error}", path.display()))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -156,43 +172,47 @@ pub(crate) fn open_private(path: &Path) -> Result<File, String> {
     platform::open(path, Mode::Lock).map_err(|_| "could not open private lock file".into())
 }
 
-fn existing(dir: &Path) -> Result<Option<File>, String> {
+pub(crate) fn snapshot(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
     platform::check_directory(dir)?;
-    match platform::open(&dir.join(GENERATED), Mode::Read) {
-        Ok(file) => Ok(Some(file)),
+    match platform::open(&dir.join(CONFIG_FILE), Mode::Read) {
+        Ok(file) => config::read_bytes(file).map(Some).map_err(|e| e.0),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err("connection.yaml is unsafe or unreadable".into()),
+        Err(_) => Err("config.yaml is unsafe or unreadable".into()),
     }
 }
 
-pub(crate) fn snapshot(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-    existing(dir)?.map(config::read_bytes).transpose().map_err(|e| e.0)
-}
-
-pub(crate) fn save(dir: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
-    let path = dir.join(GENERATED);
-    let present = existing(dir)?.is_some();
+// Both writers hold the instance transaction lock. Also guard against manual
+// edits during remote validation, process replacement and rollback.
+pub(crate) fn save(
+    dir: &Path,
+    expected: Option<&[u8]>,
+    bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    let path = dir.join(CONFIG_FILE);
+    let check = || {
+        if snapshot(dir)?.as_ref().map(|v| v.as_slice()) != expected {
+            return Err("config.yaml changed during save".to_owned());
+        }
+        Ok(())
+    };
+    check()?;
     let Some(bytes) = bytes else {
-        if present {
-            fs::remove_file(path).map_err(|_| "could not remove connection.yaml")?;
+        if expected.is_some() {
+            fs::remove_file(path).map_err(|_| "could not remove config.yaml")?;
         }
         return Ok(());
     };
     let mut nonce = [0u8; 16];
     getrandom::getrandom(&mut nonce).map_err(|_| "could not choose private temporary filename")?;
-    let temp = dir.join(format!(".connection-{:032x}.tmp", u128::from_ne_bytes(nonce)));
+    let temp = dir.join(format!(".config-{:032x}.tmp", u128::from_ne_bytes(nonce)));
     let mut file = platform::open(&temp, Mode::New)
         .map_err(|_| "could not create private temporary configuration")?;
     let result = (|| {
         file.write_all(bytes).and_then(|_| file.sync_all())
             .map_err(|_| "could not write private configuration")?;
         drop(file);
-        // The transaction lock serializes shim writers. Recheck for manual
-        // replacements before committing and leave unsafe destinations untouched.
-        if existing(dir)?.is_some() != present {
-            return Err("connection.yaml changed during save".into());
-        }
-        fs::rename(&temp, path).map_err(|_| "could not replace connection.yaml".into())
+        check()?;
+        fs::rename(&temp, path).map_err(|_| "could not replace config.yaml".to_owned())
     })();
     if result.is_err() {
         fs::remove_file(temp).map_err(|_| "could not clean up private temporary configuration")?;
@@ -212,7 +232,7 @@ mod platform {
     }
 
     pub(super) fn check_directory(dir: &Path) -> Result<(), String> {
-        config::check_parent_permissions(&dir.join(GENERATED)).map_err(|e| e.0)
+        config::check_parent_permissions(&dir.join(CONFIG_FILE)).map_err(|e| e.0)
     }
 
     pub(super) fn open(path: &Path, mode: Mode) -> io::Result<File> {

@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 #[derive(Clone)]
 pub(crate) struct UserSid {
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
     pub(crate) text: String,
 }
 
@@ -141,7 +141,7 @@ impl Drop for PipeSecurity {
 
 pub(crate) fn create_private_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
     let sid = current_user_sid().map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "user SID unavailable"))?;
-    let sddl = format!("D:P(A;;GA;;;{})", sid.text);
+    let sddl = format!("O:{0}D:P(A;;GA;;;{0})", sid.text);
     let sddl_wide = wide_str(&sddl);
     let security = unsafe {
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();

@@ -11,11 +11,10 @@ use support::{config, connection, endpoint, parse, token};
 fn dv_t005_private_connection() {
     support::isolated("dv_t005_private_connection", || {
         let key = token();
-        let legacy = config::default_config_path().unwrap();
-        assert_eq!(connection::selected_path().unwrap(), legacy);
-        assert!(!legacy.parent().unwrap().exists());
+        let path = config::default_config_path().unwrap();
+        assert!(!path.parent().unwrap().exists());
         let dir = connection::directory().unwrap();
-        let path = dir.join("connection.yaml");
+        let legacy = dir.join("connection.yaml");
         fs::write(&legacy, b"unchanged manual configuration").unwrap();
         assert!(connection::snapshot(&dir).unwrap().is_none());
         for (index, source) in [
@@ -26,15 +25,15 @@ fn dv_t005_private_connection() {
             let url = format!("https://skv.example.invalid/{index}");
             let args = [&["--server-url", url.as_str()][..], source].concat();
             let cfg = parse(&args).unwrap();
-            let bytes = connection::encode(&cfg).unwrap();
+            let bytes = connection::encode(Some(&cfg), false).unwrap();
+            let prior = fs::read(&path).ok();
             let previous = path.exists().then(|| file_id(&path));
-            connection::save(&dir, Some(&bytes)).unwrap();
+            connection::save(&dir, prior.as_deref(), Some(&bytes)).unwrap();
             if let Some(old) = previous {
                 // Replacing a staged file must change the underlying file identity.
                 assert_ne!(old, file_id(&path));
             }
             assert_private(&path);
-            assert_eq!(connection::selected_path().unwrap(), path);
             let loaded = connection::load_selected().unwrap();
             assert_eq!(loaded.server_url.as_str(), url);
             assert!(loaded.auth_key.as_str() == key);
@@ -42,9 +41,11 @@ fn dv_t005_private_connection() {
         }
 
         let original = connection::snapshot(&dir).unwrap().unwrap();
-        let candidate = connection::encode(&parse(&[
+        let candidate = connection::encode(Some(&parse(&[
             "--server-url", "https://other.example.invalid", "--auth-key", &key,
-        ]).unwrap()).unwrap();
+        ]).unwrap()), false).unwrap();
+        assert!(connection::save(&dir, Some(&candidate), None).is_err());
+        assert!(connection::save(&dir, None, Some(&candidate)).is_err());
         let failure = fail_save(&dir, &candidate).unwrap_err();
         assert!(!failure.contains(&key));
         assert!(fs::read(&path).unwrap() == *original);
@@ -65,21 +66,20 @@ fn dv_t005_private_connection() {
             assert_rejected(&dir, &candidate);
             fs::remove_file(&path).unwrap();
         }
-        connection::save(&dir, Some(&original)).unwrap();
-        connection::save(&dir, None).unwrap();
-        assert_eq!(connection::selected_path().unwrap(), legacy);
+        connection::save(&dir, None, Some(&original)).unwrap();
+        connection::save(&dir, Some(&original), None).unwrap();
+        assert!(connection::load_selected().is_err());
         assert_eq!(fs::read(&legacy).unwrap(), b"unchanged manual configuration");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     });
 }
 
 fn assert_rejected(dir: &Path, candidate: &[u8]) {
-    assert_eq!(connection::selected_path().unwrap(), dir.join("connection.yaml"));
     assert!(connection::snapshot(dir).is_err());
     assert!(connection::load_selected().is_err());
-    let error = connection::save(dir, Some(candidate)).unwrap_err();
+    let error = connection::save(dir, None, Some(candidate)).unwrap_err();
     assert!(!error.contains(&token()));
-    assert!(connection::save(dir, None).is_err());
+    assert!(connection::save(dir, None, None).is_err());
 }
 
 #[cfg(unix)]
@@ -113,7 +113,7 @@ fn fail_save(dir: &Path, bytes: &[u8]) -> Result<(), String> {
         let previous = libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
         assert_ne!(previous, libc::SIG_ERR);
         assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
-        let result = connection::save(dir, Some(bytes));
+        let result = connection::save(dir, Some(&fs::read(dir.join("config.yaml")).unwrap()), Some(bytes));
         assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &saved), 0);
         libc::signal(libc::SIGXFSZ, previous);
         result
@@ -193,6 +193,6 @@ fn fail_save(dir: &Path, bytes: &[u8]) -> Result<(), String> {
 
     // Permit validation reads but block the final replacement.
     let _reader = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
-        .open(dir.join("connection.yaml")).unwrap();
-    connection::save(dir, Some(bytes))
+        .open(dir.join("config.yaml")).unwrap();
+    connection::save(dir, Some(&fs::read(dir.join("config.yaml")).unwrap()), Some(bytes))
 }

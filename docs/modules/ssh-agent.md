@@ -255,23 +255,35 @@ skv-shim connect --server-url https://skv.example.invalid --auth-key "<token>"
 
 直接传入的令牌可能出现在命令历史和进程参数中。也可用 `--auth-key-env SKV_AUTH_KEY` 从已设置的环境变量读取，或用 `--auth-key-stdin` 从管道读取。三种方式只能选一种。只需服务地址和原始令牌，其他参数可选，包括 `--socket-path`、`--connect-timeout-ms`（默认 5000）、`--request-timeout-ms`（默认 15000）。详见 `skv-shim connect --help`。
 
-`connect` 先向指定服务器列钥，通过后将含明文令牌的配置原子保存到仅当前用户可读写的 `connection.yaml`，不会修改原 `config.yaml` 或 SSH 文件。配置改变时重启当前用户的无参数实例，未运行则启动。相同配置且服务可用时复用原进程。重启可能中断现有连接。命令通过本地 Agent 确认列钥成功后输出端点并退出，后台服务继续运行。空列表也表示列钥成功，签名仍需 Vault 授权。连接失败时查看命令错误；若激活失败会尝试恢复原配置与服务。
+`connect` 先向指定服务器列钥，通过后将连接参数和明文令牌以分行 YAML 原子写入当前用户的私有 `config.yaml`，保留 `pageant.enabled` 开关，不修改 SSH 文件。配置写回时会规范化格式，手写注释可能丢失。配置改变时重启当前用户的无参数实例，未运行则启动。相同配置且服务可用时复用原进程。重启可能中断现有连接。命令通过本地 Agent 确认列钥成功后输出端点并退出，后台服务继续运行。空列表也表示列钥成功，签名仍需 Vault 授权。连接失败时查看命令错误；若激活失败会尝试恢复原配置与服务。
 
-无参数启动立即读取配置，只在缺失、不完整或校验失败时每 2 秒重试一次。读到第一份有效配置就停止轮询，之后手工编辑文件需重启才会生效。运行时断网或认证失败不会触发配置轮询。手工配置建议完整写入后再原子替换。要恢复旧配置，先停服，移走 `connection.yaml` 再启动。管理命令缺省采用相同的文件选择规则。显式 `--config` 独立运行，文件错误立即报错，不参加自动重启。
+无参数启动立即读取配置，只在缺失、不完整或校验失败时每 2 秒重试一次。读到第一份有效配置就停止轮询，之后手工编辑文件需重启才会生效。运行时断网或认证失败不会触发配置轮询。手工配置建议完整写入后再原子替换。管理命令默认使用同一个文件。显式 `--config` 独立运行，文件错误立即报错，不参加自动重启。
 
-`skv-shim --version` 不读取配置。无参数启动时优先读取下列目录内的 `connection.yaml`，不存在时才读取原有的 `config.yaml`：
+`skv-shim --version` 不读取配置。各平台的默认配置文件只有 `config.yaml`。旧的 `connection.yaml` 和独立的 `pageant.enabled` 标记不再自动读取，也不会迁移或删除。升级前请先停止旧版后台实例。确认 `config.yaml` 中的连接参数正确后即可启动新版。只有旧文件时，请用新版 `connect` 重新配置，按需再次启用 Pageant。旧文件中可能仍有明文令牌，请妥善保管。
 
 - Windows：`%APPDATA%\skv-shim\config.yaml`
 - Linux：`$XDG_CONFIG_HOME/skv-shim/config.yaml`（未设置、为空或非绝对路径时回退 `$HOME/.config/skv-shim/config.yaml`）
 - macOS：`~/Library/Application Support/skv-shim/config.yaml`
 
-`skv-shim --config <路径>` 只读取指定文件。配置为 YAML 映射，仅接受 `server_url`、`auth_key`、可选 `socket_path`、`connect_timeout_ms`（默认 5000）与 `request_timeout_ms`（默认 15000）。`auth_key` 直接填写管理台签发或轮换返回的完整 `token`（不包含 `Bearer `），格式非法、含空白换行、预加前缀或为空时校验失败；错误只输出字段名、固定原因与配置文件路径，不回显配置内容。`server_url` 必须使用 HTTPS；为便于本机联调仅对 `localhost`、`127.0.0.1`、`::1` 允许 HTTP。Unix 配置文件和目录必须归当前用户所有、权限为 0600 或 0400 且目录不被其他用户写入；Windows 配置文件必须归当前用户所有，不限制 DACL 主体，所在目录须为真实目录且非符号链接。
+`skv-shim --config <路径>` 只读取指定文件。配置为 YAML 映射，仅接受 `server_url`、`auth_key`、可选 `socket_path`、`connect_timeout_ms`（默认 5000）、`request_timeout_ms`（默认 15000）和 `pageant` 映射（`enabled` 必须是布尔值，缺省为 `false`）。`auth_key` 直接填写管理台签发或轮换返回的完整 `token`（不包含 `Bearer `），格式非法、含空白换行、预加前缀或为空时校验失败；错误只输出字段名、固定原因与配置文件路径，不回显配置内容。`server_url` 必须使用 HTTPS；为便于本机联调仅对 `localhost`、`127.0.0.1`、`::1` 允许 HTTP。Unix 配置文件和目录必须归当前用户所有、权限为 0600 或 0400 且目录不被其他用户写入；Windows 配置文件必须归当前用户所有，所在目录须为真实目录且非符号链接。默认配置仅允许当前用户访问，拒绝硬链接；显式 `--config` 不额外限制 DACL 主体。
 
 启动后 shim 创建仅当前用户可访问的本地端点：Windows 默认 `\\.\pipe\skv-<用户SID>`，使用仅当前用户 ACL、首实例标志并拒绝远程客户端；Linux/macOS 默认位于当前用户 0700 私有运行目录中的 `agent.sock`（`XDG_RUNTIME_DIR/skv-shim/agent.sock` 或临时目录 `skv-shim-<uid>/agent.sock`），并校验目录、socket 权限和连接对端 UID。端点已存在或占用时启动失败，不覆盖其他 Agent 管道或已有 socket；正常退出只清理设备号与 inode 匹配的自有 socket。stderr 会打印实际端点及 `SSH_AUTH_SOCK` 或 `IdentityAgent` 设置提示。Windows 默认管道前缀已由 `skv-agent-` 改为 `skv-`；已有托管 SSH 配置需执行 `skv-shim refresh` 或重新 `skv-shim add <host>` 更新 `IdentityAgent`，显式 `socket_path` 不受影响。
 
 Agent 运行通过 `sfo-log` 将固定 INFO 级别日志写入平台默认配置目录下的 `logs` 子目录（Windows `%APPDATA%\skv-shim\logs`、Linux `$XDG_CONFIG_HOME/skv-shim/logs` 或 `~/.config/skv-shim/logs`、macOS `~/Library/Application Support/skv-shim/logs`），不采用 `RUST_LOG` 覆盖，仅写文件，不改变现有 stdout/stderr 提示，也不新增配置字段。日志目录在 Unix 要求归当前用户所有且权限为 0700，在 Windows 要求归当前用户所有并位于用户配置目录下；当前文件为 `skv-shim_rCURRENT.log`，按 10 MiB 轮转为 `skv-shim_rNNNNN.log`，最多保留 10 个轮转文件。记录启动等待/监听端点、密钥列表、会话绑定以及签名结果：签名日志包含目标公钥的算法、`SHA256:` 指纹、已缓存时的转义截断 `key_id`/`comment`、flags、绑定或未绑定模式和失败原因（非法 flags、无有效绑定、绑定过期、服务端拒绝的 HTTP 状态码与错误码、传输/响应异常、返回签名校验失败等）。日志不记录 `auth_key`、被签名数据、签名结果、host key、会话 ID 或完整配置；日志目录不可用或初始化失败时仅禁用日志，运行中写入失败也不会阻止 Agent 监听和签名。
 
 本地协议支持 `REQUEST_IDENTITIES`、`SIGN_REQUEST` 和 `EXTENSION session-bind@openssh.com`，按连接隔离绑定；未知、转发、增删密钥和锁定/解锁请求返回 `SSH_AGENT_FAILURE` 且无副作用。帧长度为 1..=262144 字节，越界或截断断开该连接。`SIGN_REQUEST` 要求 Ed25519 和 P-256 的标志为 0，`ssh-rsa` 用户公钥的标志 2 和 4 分别对应 `rsa-sha2-256` 和 `rsa-sha2-512`，须与登录原文和返回签名一致，禁止 SHA-1：本连接已有未过期绑定时向服务端提交带 `binding_id` 的请求；从未尝试 `session-bind` 的连接改为提交不带 `binding_id` 的未绑定签名请求（是否允许完全由服务端凭据 `sign_unbound` 作用域决定）；一旦尝试过 `session-bind`（无论成功或失败）或绑定过期，本连接不再走未绑定签名，后续成功重新绑定后恢复绑定路径。两种模式都在交付前按请求公钥验证返回的 SSH 签名。HTTP 客户端禁用代理和重定向、不自动重试、限制响应体 1 MiB；响应丢失或无法验证时向 ssh 返回失败。shim 运行时不缓存密钥或凭据，不修改配置文件，不调用管理员接口降级。
+
+#### Windows Pageant 兼容模式
+
+Windows 默认后台实例可以同时为 OpenSSH 和 Pageant 客户端提供远程签名。Pageant 初始关闭，使用 `skv-shim pageant enable` 开启，`skv-shim pageant disable` 关闭，`skv-shim pageant status` 查看已保存的偏好与当前实例的实际监听状态。Linux 和 macOS 不提供这组命令。
+
+开关只适用于当前用户的默认实例。开启或关闭会把 `config.yaml` 中 `pageant` 下的 `enabled` 设为 `true` 或 `false`，保留连接设置。`status` 不改写配置。命令无需再次提供令牌或访问远端。可以先启用 Pageant，此时文件中可以只有开关，后台会等到 `connect` 补齐连接设置后再开始监听。重启和重新执行 `connect` 保留开关，两个入口都使用当前连接的凭据。显式 `--config` 实例不参与。
+
+变更开关时，命令使用与 `connect` 共用的流程停止已就绪的后台实例，保存偏好并等待新实例就绪。重启会断开本地 Agent 连接并清除相应的会话绑定。正在进行的登录可能需要重试，已经提交的远程签名仍可能完成。查询状态或重复设置已经生效的值不会重启。后台实例在现有的 `instance.state` 中记录两个入口的状态。新旧版本的连接指纹计算方式不同，旧进程仍在运行时，`pageant` 和 `connect` 可能会拒绝重启，以免切换到其他连接身份。
+
+启用后可在 PuTTY、Plink 等客户端选择 Pageant 认证。shim 同时监听 PuTTY 约定的当前用户命名管道和传统 `WM_COPYDATA` 隐藏窗口。任一入口被占用时，本实例放弃两个入口，OpenSSH 继续工作。此时偏好仍为开启，命令以非零状态报告未生效。退出冲突的代理后再次执行 `skv-shim pageant enable` 即可重试。
+
+列举密钥需 `list_keys` 和 `sign`，且凭据须获准使用目标密钥。PuTTY 等未发送会话绑定的客户端还需显式授予 `sign_unbound` 才能登录，开关不会修改权限。未绑定签名缺少基于会话绑定的反中继和重放保护。传统窗口每次仅处理一条 SSH2 密钥列表或签名请求，不接受会话绑定或密钥管理操作。
 
 #### SSH 配置管理命令
 

@@ -74,7 +74,18 @@ pub(crate) fn read_bytes(file: File) -> Result<Zeroizing<Vec<u8>>, ConfigError> 
     Ok(bytes)
 }
 
+// The Pageant command may save a preference before the first connect.
+#[derive(Default)]
+pub(crate) struct Settings {
+    pub connection: Option<ShimConfig>,
+    pub pageant_enabled: bool,
+}
+
 pub(crate) fn parse(bytes: &[u8]) -> Result<ShimConfig, ConfigError> {
+    parse_settings(bytes)?.connection.ok_or_else(|| ConfigError::new("server_url is required"))
+}
+
+pub(crate) fn parse_settings(bytes: &[u8]) -> Result<Settings, ConfigError> {
     let options = serde_saphyr::options! { with_snippet: false };
     let value: Value = serde_saphyr::from_slice_with_options(bytes, options)
         .map_err(|_| ConfigError::new("configuration file is not valid YAML"))?;
@@ -84,11 +95,35 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ShimConfig, ConfigError> {
     for key in map.keys() {
         if !matches!(
             key.as_str(),
-            "server_url" | "auth_key" | "socket_path" | "connect_timeout_ms" | "request_timeout_ms"
+            "server_url" | "auth_key" | "socket_path" | "connect_timeout_ms" | "request_timeout_ms" | "pageant"
         ) {
             return Err(ConfigError::new("unknown configuration field"));
         }
     }
+    let pageant_enabled = match map.get("pageant") {
+        None => false,
+        Some(value) => {
+            let pageant = value.as_object()
+                .ok_or_else(|| ConfigError::new("pageant must be a YAML mapping"))?;
+            if pageant.keys().any(|key| key != "enabled") {
+                return Err(ConfigError::new("unknown pageant configuration field"));
+            }
+            match pageant.get("enabled") {
+                None => false,
+                Some(value) => value.as_bool()
+                    .ok_or_else(|| ConfigError::new("pageant.enabled must be a boolean"))?,
+            }
+        }
+    };
+    let connection = if map.len() == 1 && map.contains_key("pageant") {
+        None
+    } else {
+        Some(parse_connection(map)?)
+    };
+    Ok(Settings { connection, pageant_enabled })
+}
+
+fn parse_connection(map: &Map<String, Value>) -> Result<ShimConfig, ConfigError> {
     let server_url = parse_server_url(required_string(map, "server_url")?)?;
     let auth_key = Zeroizing::new(required_string(map, "auth_key")?.to_owned());
     validate_auth_key(&auth_key)?;

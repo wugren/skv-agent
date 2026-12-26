@@ -14,6 +14,8 @@ mod connection;
 mod instance;
 mod endpoint;
 mod logging;
+#[cfg(windows)]
+mod pageant;
 mod protocol;
 mod ssh_config;
 #[cfg(test)]
@@ -39,6 +41,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Control Pageant compatibility for the current user's background Agent
+    #[cfg(windows)]
+    #[command(subcommand)]
+    Pageant(pageant::Action),
     /// Configure skv-server and start or restart the current user's background Agent
     Connect(connection::ConnectArgs),
     /// Add or update a host block and include the managed config in ~/.ssh/config
@@ -110,6 +116,10 @@ fn main() -> ExitCode {
     let cli = parse_cli();
     match cli.command {
         None => run(cli.config),
+        #[cfg(windows)]
+        Some(Commands::Pageant(action)) => {
+            report(runtime().and_then(|runtime| runtime.block_on(pageant::command(action))))
+        }
         Some(Commands::Connect(args)) => {
             let remove_env = args.auth_key_env.clone();
             let result = connection::parse_args(args).and_then(|config| {
@@ -196,48 +206,66 @@ async fn serve(explicit: Option<PathBuf>) -> Result<(), String> {
         }
     };
 
-    tokio::select! {
-        _ = shutdown => Ok(()),
-        result = run_agent(explicit) => result,
+    tokio::pin!(shutdown);
+    if explicit.is_some() {
+        return tokio::select! {
+            _ = &mut shutdown => Ok(()),
+            result = listen(explicit.as_deref(), None) => result,
+        };
     }
+    let instance = tokio::select! {
+        _ = &mut shutdown => return Ok(()),
+        instance = acquire_instance() => instance?,
+    };
+    let mut managed = Managed {
+        instance: &instance,
+        #[cfg(windows)]
+        pageant: pageant::Service::default(),
+    };
+    let result = tokio::select! {
+        _ = shutdown => Ok(()),
+        _ = instance.stopped() => Ok(()),
+        result = listen(None, Some(&mut managed)) => result,
+    };
+    // Hold the kernel lifetime lock through shutdown, including Ctrl+C.
+    #[cfg(windows)]
+    managed.pageant.stop().await;
+    result
 }
 
-async fn run_agent(explicit: Option<PathBuf>) -> Result<(), String> {
-    if explicit.is_some() {
-        return listen(explicit.as_deref(), None).await;
-    }
-    let instance = {
-        // An unset home cannot be repaired by a file change. An inaccessible
-        // directory can, and must not cause the login process to disappear.
-        config::default_config_path().map_err(|e| e.to_string())?;
-        let mut warned = false;
-        let dir = loop {
-            match connection::directory() {
-                Ok(path) => break path,
-                Err(_) => {
-                    if !warned {
-                        sfo_log::warn!(
-                            target: "skv_shim",
-                            "event=startup result=waiting reason=unsafe_configuration_directory"
-                        );
-                        eprintln!("skv-shim: waiting for a safe configuration directory");
-                        warned = true;
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+struct Managed<'a> {
+    instance: &'a instance::Instance,
+    #[cfg(windows)]
+    pageant: pageant::Service,
+}
+
+async fn acquire_instance() -> Result<instance::Instance, String> {
+    // An unset home cannot be repaired by a file change. An inaccessible
+    // directory can, and must not cause the login process to disappear.
+    config::default_config_path().map_err(|e| e.to_string())?;
+    let mut warned = false;
+    let dir = loop {
+        match connection::directory() {
+            Ok(path) => break path,
+            Err(_) => {
+                if !warned {
+                    sfo_log::warn!(
+                        target: "skv_shim",
+                        "event=startup result=waiting reason=unsafe_configuration_directory"
+                    );
+                    eprintln!("skv-shim: waiting for a safe configuration directory");
+                    warned = true;
                 }
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
-        };
-        instance::Instance::acquire(&dir)?
+        }
     };
-    tokio::select! {
-        _ = instance.stopped() => Ok(()),
-        result = listen(None, Some(&instance)) => result,
-    }
+    instance::Instance::acquire(&dir)
 }
 
 async fn listen(
     explicit: Option<&std::path::Path>,
-    managed: Option<&instance::Instance>,
+    managed: Option<&mut Managed<'_>>,
 ) -> Result<(), String> {
     let mut warned = false;
     let config = loop {
@@ -261,6 +289,14 @@ async fn listen(
         }
     };
 
+    let managed = match managed {
+        Some(owner) => {
+            let fingerprint = connect::fingerprint(&config)?;
+            instance::verify_startup(&fingerprint)?;
+            Some((owner, fingerprint))
+        }
+        None => None,
+    };
     let client = Arc::new(
         client::AgentClient::new(&config)
             .map_err(|_| "could not initialize HTTP client".to_owned())?,
@@ -273,8 +309,15 @@ async fn listen(
         error.to_string()
     })?;
     let description = bound.description();
-    if let Some(instance) = managed {
-        instance.ready(&connect::fingerprint(&config)?)?;
+    #[cfg(unix)]
+    if let Some((owner, fingerprint)) = managed {
+        owner.instance.ready(&fingerprint)?;
+    }
+    #[cfg(windows)]
+    let mut managed = managed;
+    #[cfg(windows)]
+    if let Some((owner, fingerprint)) = &mut managed {
+        owner.instance.ready(fingerprint, |dir| owner.pageant.start(dir, &client, fingerprint))?;
     }
     drop(config);
     sfo_log::info!(
@@ -283,27 +326,41 @@ async fn listen(
     );
     eprintln!("skv-shim: listening on {description}");
     eprintln!("skv-shim: {}", endpoint::setup_hint(&description));
-    loop {
-        match bound.accept().await {
-            Ok(stream) => {
-                let client = client.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = agent::handle_connection(stream, client).await {
-                        sfo_log::warn!(
-                            target: "skv_shim",
-                            "event=connection result=failure error={error}"
-                        );
-                    }
-                });
+    let accept = async {
+        loop {
+            match bound.accept().await {
+                Ok(stream) => {
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = agent::handle_connection(stream, client).await {
+                            sfo_log::warn!(
+                                target: "skv_shim",
+                                "event=connection result=failure error={error}"
+                            );
+                        }
+                    });
+                }
+                Err(error) => {
+                    sfo_log::warn!(
+                        target: "skv_shim",
+                        "event=agent result=accept_failed error={error}"
+                    );
+                    eprintln!("skv-shim: {error}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             }
-            Err(error) => {
-                sfo_log::warn!(
-                    target: "skv_shim",
-                    "event=agent result=accept_failed error={error}"
-                );
-                eprintln!("skv-shim: {error}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::pin!(accept);
+    #[cfg(windows)]
+    if let Some((owner, fingerprint)) = managed {
+        tokio::select! {
+            result = &mut accept => return result,
+            _ = owner.pageant.serve(&client) => {
+                // A failed pair must not leave the status command reporting success.
+                owner.instance.ready(&fingerprint, |_| false)?;
             }
         }
     }
+    accept.await
 }

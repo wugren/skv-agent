@@ -93,6 +93,13 @@ impl<'a> Cursor<'a> {
     }
 }
 
+// Preserve a recognized binding attempt even if its remaining fields are invalid.
+pub(crate) fn is_session_bind(payload: &[u8]) -> bool {
+    let mut cursor = Cursor::new(payload);
+    cursor.read_u8() == Ok(SSH_AGENTC_EXTENSION)
+        && cursor.read_string() == Ok(EXTENSION_SESSION_BIND)
+}
+
 pub(crate) fn decode_request(payload: &[u8]) -> Result<AgentRequest, DecodeError> {
     let mut cursor = Cursor::new(payload);
     let message_type = cursor.read_u8()?;
